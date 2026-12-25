@@ -1,0 +1,6 @@
+.secrets.local.json
+.secrets*
+__pycache__/
+*.pyc
+listing/cards/
+*.log
