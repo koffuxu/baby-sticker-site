@@ -1,115 +1,56 @@
-# 宝宝表情包定制 · 卡券自助生成站
+# 宝宝表情包定制 · 自动发货系统
 
-买家下单自动收到卡券 → 打开网站输卡券（或点带 `?code=` 的链接）→ 上传宝宝照片 →
-Mac Mini worker 调 Codex 一次生成整版表情图 → 程序切片（动图款套动效）→ 页面下载。
-每卡限生成一次；照片/成品 72 小时自动删除；售后微信 keeepdance（页面底部）。
+把一个人工接单的 AI 表情包小产品，改成全自动发货：买家在小红书/闲鱼拍下，自动收到制作链接，上传一张宝宝照片，约 2 分钟生成整套微信表情包，下载后按页面教程添加到微信。卖家不用守私信、不用手动返图。
 
-- 线上地址：https://kf-sticker.pages.dev （Cloudflare Pages 项目 `kf-sticker`，独立 D1 `kf-sticker-db`，不动 kf-redeem/星选桥接）
-- 方案文档：`~/workspace/proactivity/baby-sticker-site-20261225/宝宝表情包自动发货网站-方案-20261225.md`
+拆解、复刻、上架的完整记录见我的文章《对标账号卖了 1253 单的 AI 表情包，我用自动发货复刻上架了》。
 
-## 定价（改价只改一处）
+## 系统结构
 
-`site/_worker.js` 顶部 `CONFIG.pricing`，改完跑 `python3 deploy.py`：
+两部分：
 
-| SKU | 名称 | 售价 | 划线价 | 角标 | 交付 |
-|---|---|---|---|---|---|
-| `roar_static` | 宝宝咆哮风 | ¥6.9 | ¥9.9 | 新店特惠 | 12 张静态 PNG 240×240 |
-| `danmu_static` | 宝宝弹幕风 | ¥6.9 | ¥9.9 | 新店特惠 | 12 张静态 PNG 240×240 |
-| `newyear_gif` | 宝宝新年动图 | ¥9.9（新年特价） | ¥13.6 | 新年特价 | 8 张 GIF 240×240 <500KB |
+- **前端网页**（`site/_worker.js`）：部署在 Cloudflare Pages + D1。买家点发货链接进来，确认卡券、上传照片、看进度、下载成品。不用注册、不用装 App。
+- **Worker**（`worker/worker.py`）：跑在自己 Mac Mini 上的后台程序。每 15 秒去云端领一次单，调用本机 AI 生成工具生成整版表情图，程序切片、套 GIF 动效，成品传回云端。生成用自己的额度，不用给云服务付费；代价是机器要常开。
 
-价格只影响页面展示与上架文案，卡券按 SKU 核销，与价格无关；新年特价结束把
-`newyear_gif.price` 改回 13.6、去掉 badge 即可。
+订单流转：买家提交照片 → 订单进云端数据库排队 → Worker 领单生成 → 成品回传 → 买家页面刷新出下载按钮。生成失败自动重试一次，再失败转人工并 Telegram 告警。
 
-## 架构
+## 核心提示词
+
+整版生成、程序切片，是成本和一致性的关键。提示词模板在 `worker/worker.py` 的 `PROMPT_TEMPLATE`，四款 SKU（咆哮/弹幕/新年静态/新年动图）只是换词表和风格句：
 
 ```
-买家 ──卡券+照片──> Cloudflare Pages (_worker.js 单文件：前端 SPA + API)
-                        │  D1 kf-sticker-db：cards / orders / files(BLOB)
-                        ▲  worker 主动轮询 claim（出站请求，Bearer 鉴权）
-                   Mac Mini worker/worker.py
-                        · 下载照片 → codex exec 生成整版图（提示词模板按 SKU 写死）
-                        · 切片补方 240×240 → 动图款套通用动效（呼吸缩放+浮动+金色闪光）
-                        · 成品逐文件二进制上传 → finalize
+使用你的图片生成工具，基于附件照片中这个孩子的脸，生成一张微信表情包整版图，并保存为当前目录下的 output.png。
+
+要求：
+- {cols}列x{rows}行共{count}格，每格一个表情：同一个孩子的脸（保持五官、发型一致，只换表情和动作），大头贴抠图风格，纯白背景，脸部边缘有白色描边
+- 风格：{style}
+- {count}格的花字依次是：{words}。花字必须逐字准确，一个错字都不要
+- 整版图为正方形，{count}格均匀排列，每格内容完整落在自己格子中央、四周至少留格子宽高十分之一的纯白边距，花字和装饰不许跨到相邻格子，花字底部距格子下边缘至少留一成空白、不许贴边，方便后续程序切片；不要画格子线
+- 只生成这一张图，不要做其他任何事。生成完成后只回复：已保存 output.png，并说明图片尺寸
+- 如果图片生成被拒绝或无法完成，如实回复拒绝的原始原因，不要改用其他方式绕过
 ```
 
-- 文件存储：D1 BLOB（照片前端压缩 ≤~800KB、服务端上限 900KB；成品单文件 ≤700KB）。
-  下载必须带卡号+订单 token，无公开可枚举 URL。订单完成即删照片；72 小时到期在
-  查询/下载/claim 时机会性清理（删 blob、标 expired），无 cron。
-- 提交幂等：前端本地生成 token 随提交发送并先存 localStorage，响应丢失后重试带同一
-  token 返回原订单；无 token 的重复提交一律 409（每卡一次）。
-- 失败处理：worker 失败上报后服务端自动重排队 1 次（attempts<2），再失败转
-  `failed_manual`，买家页面只显示「需要人工处理」话术。人工兜底：看
-  `GET /api/admin/stats` 的 failed_manual 列表，人工生成后用 worker token 调
-  逐文件上传 + finalize 接口补单（见 worker.py 的 complete 逻辑）。
-- claim 防卡单：processing 超 20 分钟可被其他 worker 重领；同 worker 重领自己的单
-  不重复计 attempts（claim 响应丢失时重试安全）。
+三个关键点：同脸一致、逐字花字、四周留白方便切片。切片程序带智能找边（在等分线附近找最白的一行再切），花字不会被截断。
 
-## 部署 / 更新
+## 自动发货的关键设计：批次码
 
-```bash
-cd ~/workspace/baby-sticker-site
-python3 deploy.py     # 建/复用 D1+Pages 项目、写绑定与 secret、部署 site/_worker.js
-curl https://kf-sticker.pages.dev/health
-```
+小红书个人售卖的自动发货是固定文案，没有逐单卡号。解法是**批次码固定链接**：链接带一个批次码，总可用次数封顶并与商品库存对齐（如库存 50、批次码可用 50 次）。买家提交时系统扣一次数、生成内部订单号，查状态和下载都走订单号。
 
-密钥：`WORKER_TOKEN` / `ADMIN_TOKEN` 首次部署生成，存本目录 `.secrets.local.json`
-（600，已 gitignore）+ Cloudflare secret，值不进代码/聊天/日志。轮换 = 删掉该文件
-重跑 deploy.py，并同步更新 Mac Mini worker 的 token 文件。
+防外泄三招：总次数封顶、销量与消耗对账、泄了就换批次码改发货文案。
 
-## 生成卡券
+其他规则：每单限生成一次（系统故障重试不占买家次数）；照片制作完成后自动删除；成品保留 72 小时；下载需订单凭证。
 
-```bash
-python3 tools/gen_cards.py --sku roar_static  --channel xhs    --count 50
-python3 tools/gen_cards.py --sku danmu_static --channel xianyu --count 50 --out cards.txt
-python3 tools/gen_cards.py --sku newyear_gif  --channel xhs    --count 50
-```
+## 自己搭一套
 
-输出每行 `卡号<TAB>兑换链接(?code=预填)`，把卡号/链接导入对应平台库存自动发货。
-渠道（xhs/xianyu/taobao/test）分开记账；卡券 90 天有效。
-查库存与失败单：`GET /api/admin/stats`（Bearer ADMIN_TOKEN）。
+1. Cloudflare 建 Pages 项目 + D1 数据库，执行 `schema.sql` 建表
+2. 设置 `WORKER_TOKEN` / `ADMIN_TOKEN` 两个密钥（Cloudflare Secrets），改 `site/_worker.js` 里的 `CONFIG`（售后微信、套餐定价）
+3. `python3 deploy.py` 部署前端
+4. Mac（或任意常开机器）上跑 `worker/worker.py`，token 放环境变量或 600 权限文件；建议用 LaunchAgent/systemd 做开机自启、崩溃拉起
+5. 用管理接口建批次码，把固定链接填进小红书自动发货文案 / 闲鱼文本卡券
 
-## Mac Mini worker
+## 交流
 
-前置：Python 3 + Pillow（`python3 -m pip install Pillow`）、`codex` 在 PATH、系统 curl。
-把本目录 `worker/worker.py` 拷到 Mac Mini，并把 WORKER_TOKEN 写到
-`~/.baby-sticker-worker-token`（600，从 `.secrets.local.json` 取值，不要经聊天传）。
+- 微信：`keeepdance`（备注表情包）
+- Telegram 群：https://t.me/aixgrowth
+- Telegram 频道：https://t.me/aiyangmaodang
 
-```bash
-# 常驻轮询（2026-12-25 KO 批准，已部署 Mac Mini：~/baby-sticker-worker/，LaunchAgent com.koffu.baby-sticker-worker，RunAtLoad+KeepAlive，日志 ~/baby-sticker-worker/worker.log，token ~/.baby-sticker-worker-token 600）
-BABY_STICKER_SITE=https://kf-sticker.pages.dev \
-BABY_STICKER_TOKEN_FILE=~/.baby-sticker-worker-token \
-python3 worker.py
-
-python3 worker.py --once            # 只处理一单
-python3 worker.py --once --mock --mock-sheet ~/workspace/baby-sticker-test-output.png
-                                    # Mock：不调 Codex，用样张走完切片/动效/回传
-```
-
-提示词模板与词表在 `worker.py` 的 `SKU_SPECS`（咆哮 12 词 / 弹幕 12 词 / 新年 8 词），
-改词只改那里。动效为不挑脸型的通用动效（缩放+浮动+闪光），GIF 96 色量化、
-超 500KB 自动减帧重试。
-
-## 已知限制 / 风险
-
-1. **真人宝宝照片未验证**：Codex 生成只实测过 AI 参考图。开卖前用一张真人宝宝照
-   跑通真实模式一单；被拦则换引擎或半人工，网站骨架不变。
-2. **pages.dev 新子域名机器人拦截**：非浏览器 UA 的 POST 会被挂起。买家在微信/
-   小红书浏览器内不受影响；worker/gen_cards 已带浏览器 UA。绑自定义域名后此问题消失。
-3. **worker 依赖 Mac Mini 在线 + Codex 额度**：离线时订单排队不丢，买家页显示排队；
-   详情页时效承诺写「24 小时内」。当前无离线告警（TG 通知未接，二期）。
-4. **无 OCR 质检**：整版图花字错字靠提示词约束+售后人工判断；质检二期再加。
-5. **限频较弱**：卡号 12 位随机字母数字防猜，但接口无 IP 限频；量大后加 Cloudflare
-   Rate Limiting 规则。
-6. D1 BLOB 适合当前量级（单文件 <1MB、日几十单）；量级上去后迁 R2，接口不变。
-7. 售后微信为个人号 keeepdance，页面只展示微信号可复制（无二维码图，待 KO 提供）。
-
-## 验收记录（2026-12-25 凌晨）
-
-- 部署：kf-sticker.pages.dev，/health 与首页 200，/api/config 返回三档定价
-  （6.9/6.9/新年特价 9.9 划线 13.6）。
-- E2E（mock worker）：静态款 12 张 PNG 240×240 全流程通（输卡→上传→生成→单张下载
-  →zip 12 条目校验通过）；动图款 8 张 GIF 240×240、16 帧、最大 448KB <500KB，
-  zip 8 条目通过。
-- 安全校验：无效卡 404、worker 接口无 token 401、同卡二次提交 409、
-  同 token 幂等重试返回原订单、无 token 查状态/下载 403。
-- 测试卡渠道均为 test；另有数张早期超时重试产生的 test 卡留在库中（未用，无害）。
+AI 生成定制，不保证 100% 还原。代码供学习复刻，商用请自行处理平台规则与肖像授权。

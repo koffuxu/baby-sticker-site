@@ -13,6 +13,8 @@ const CONFIG = {
                      price: 6.9,  listPrice: 9.9,  badge: "新店特惠" },
     newyear_gif:   { name: "宝宝新年动图款",   desc: "8 张动态表情 · 微信可用",  count: 8,  kind: "gif",
                      price: 9.9,  listPrice: 13.6, badge: "新年特价" },
+    newyear_static:{ name: "宝宝新年静态款",   desc: "12 张静态表情 · 微信可用", count: 12, kind: "png",
+                     price: 6.9,  listPrice: 9.9,  badge: "新年特价" },
   },
 };
 
@@ -126,7 +128,14 @@ export default {
       if (path === "/api/card/check" && req.method === "POST") {
         const { code } = await req.json().catch(() => ({}));
         const card = await env.DB.prepare(`SELECT * FROM cards WHERE code=?`).bind(normCode(code)).first();
-        if (!card) return err("卡券不存在，请核对后重试", 404);
+        if (!card) {
+          const batch = await env.DB.prepare(`SELECT * FROM batch_codes WHERE code=?`).bind(normCode(code)).first();
+          if (!batch) return err("卡券不存在，请核对后重试", 404);
+          if (batch.expires_at < now()) return err("链接已过期，请联系售后", 410);
+          if (batch.uses_left <= 0)
+            return json({ ok: true, used: true, message: "本批制作名额已用完，请私信售后并备注订单号，我们马上为你处理。" });
+          return json({ ok: true, used: false, sku: batch.sku, skuInfo: CONFIG.pricing[batch.sku] });
+        }
         if (card.expires_at < now()) return err("卡券已过期，请联系售后", 410);
         if (card.status !== "unused")
           return json({ ok: true, used: true, message: "这张卡券已经使用过啦，请用提交时保存的链接查看进度；找不到请联系售后并备注卡券号。" });
@@ -144,7 +153,32 @@ export default {
         if (photo.length > CONFIG.maxPhotoBytes) return err("照片太大了，请换一张或截图后上传");
         if (photo.length < 1024) return err("照片数据有误，请重新上传");
         const card = await env.DB.prepare(`SELECT * FROM cards WHERE code=?`).bind(code).first();
-        if (!card) return err("卡券不存在，请核对后重试", 404);
+        if (!card) {
+          // 批次码：固定发货内容共用链接，总次数封顶；每单内部生成唯一订单码
+          const batch = await env.DB.prepare(`SELECT * FROM batch_codes WHERE code=?`).bind(code).first();
+          if (!batch) return err("卡券不存在，请核对后重试", 404);
+          if (batch.expires_at < now()) return err("链接已过期，请联系售后", 410);
+          const clientToken = /^[a-f0-9]{32,64}$/.test(body.token || "") ? body.token : null;
+          const token = clientToken || randHex(24);
+          if (clientToken) {
+            const exist = await env.DB.prepare(
+              `SELECT * FROM orders WHERE token_hash=? AND code LIKE ?`).bind(await sha256Hex(clientToken), code + "-%").first();
+            if (exist) return json({ ok: true, order_id: exist.id, order_code: exist.code, token: clientToken,
+              sku: exist.sku, skuInfo: CONFIG.pricing[exist.sku], queue_ahead: 0, idempotent: true });
+          }
+          const dec = await env.DB.prepare(
+            `UPDATE batch_codes SET uses_left=uses_left-1 WHERE code=? AND uses_left>0`).bind(code).run();
+          if (!dec.meta || dec.meta.changes !== 1)
+            return err("本批制作名额已用完，请私信售后并备注订单号", 409);
+          const id = "o" + randHex(10), t = now(), orderCode = code + "-" + randHex(4).toUpperCase();
+          await env.DB.prepare(
+            `INSERT INTO orders (id, code, sku, status, token_hash, photo, photo_type, attempts, created_at, updated_at, expires_at)
+             VALUES (?,?,?,?,?,?,?,0,?,?,?)`)
+            .bind(id, orderCode, batch.sku, "queued", await sha256Hex(token), photo,
+                  body.photo_type || "image/jpeg", t, t, t + CONFIG.orderTtlHours * 3600).run();
+          return json({ ok: true, order_id: id, order_code: orderCode, token, sku: batch.sku,
+                        skuInfo: CONFIG.pricing[batch.sku], queue_ahead: 0 });
+        }
         if (card.expires_at < now()) return err("卡券已过期，请联系售后", 410);
         // 幂等：前端本地生成 token 随提交发送；响应丢失后重试带同一 token，返回原订单
         const clientToken = /^[a-f0-9]{32,64}$/.test(body.token || "") ? body.token : null;
@@ -341,6 +375,22 @@ export default {
         await env.DB.batch(stmts);
         return json({ ok: true, sku, channel, count, codes });
       }
+      if (path === "/api/admin/batch" && req.method === "POST") {
+        if (!bearerOk(req, env.ADMIN_TOKEN)) return err("unauthorized", 401);
+        const body = await req.json().catch(() => ({}));
+        if (!CONFIG.pricing[body.sku]) return err("sku invalid");
+        const uses = Math.min(Math.max(Number(body.uses) || 50, 1), 1000);
+        const days = Math.min(Math.max(Number(body.days) || 90, 1), 365);
+        const prefix = String(body.prefix || "BB").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6) || "BB";
+        const seg = () => { const b = new Uint8Array(4); crypto.getRandomValues(b);
+          return [...b].map(x => CODE_ALPHABET[x % CODE_ALPHABET.length]).join(""); };
+        const code = `${prefix}-${seg()}-${seg()}`;
+        const t = now();
+        await env.DB.prepare(
+          `INSERT INTO batch_codes (code, sku, channel, uses_left, uses_total, created_at, expires_at) VALUES (?,?,?,?,?,?,?)`)
+          .bind(code, body.sku, String(body.channel || "xhs-fixed").slice(0, 32), uses, uses, t, t + days * 86400).run();
+        return json({ ok: true, code, sku: body.sku, uses, url: "https://kf-sticker.pages.dev/?code=" + code });
+      }
       if (path === "/api/admin/stats" && req.method === "GET") {
         if (!bearerOk(req, env.ADMIN_TOKEN)) return err("unauthorized", 401);
         const cards = await env.DB.prepare(
@@ -349,7 +399,8 @@ export default {
           `SELECT sku, status, COUNT(*) AS n FROM orders GROUP BY sku, status`).all();
         const failed = await env.DB.prepare(
           `SELECT id, code, sku, fail_reason, created_at FROM orders WHERE status='failed_manual' ORDER BY created_at DESC LIMIT 20`).all();
-        return json({ ok: true, cards: cards.results, orders: orders.results, failed_manual: failed.results });
+        const batches = await env.DB.prepare(`SELECT code, sku, channel, uses_left, uses_total FROM batch_codes`).all();
+        return json({ ok: true, cards: cards.results, orders: orders.results, failed_manual: failed.results, batches: batches.results });
       }
 
       return err("not found", 404);
@@ -534,7 +585,7 @@ $("submitBtn").onclick=async()=>{
   const {data}=await api("/api/orders",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({code:CODE,token:clientToken,photo_base64:photoB64,photo_type:"image/jpeg",consent:true})});
   if(!data.ok){showMsg("msg2",data.error||"提交失败，请重试","err");$("submitBtn").disabled=false;return;}
-  ORDER={order_id:data.order_id,token:data.token,code:CODE};
+  ORDER={order_id:data.order_id,token:data.token,code:data.order_code||CODE};
   localStorage.setItem("kf-sticker-order",JSON.stringify(ORDER));
   history.replaceState(null,"","?code="+encodeURIComponent(CODE));
   gotoStatus();

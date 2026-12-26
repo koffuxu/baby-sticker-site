@@ -34,3 +34,12 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_cards_channel ON cards(channel, sku, status);
+CREATE TABLE IF NOT EXISTS batch_codes (
+  code TEXT PRIMARY KEY,
+  sku TEXT NOT NULL,
+  channel TEXT NOT NULL DEFAULT 'xhs-fixed',
+  uses_left INTEGER NOT NULL,
+  uses_total INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);

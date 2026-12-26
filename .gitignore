@@ -4,3 +4,7 @@ __pycache__/
 *.pyc
 listing/cards/
 *.log
+listing/
+tutorial/
+TODO-反馈.md
+README-内部版.md.bak
